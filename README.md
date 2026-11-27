@@ -27,6 +27,12 @@ Pour chaque candidat, le programme calcule **MAE**, **MSE**, **PSNR** et **SSIM*
 - Journal coloré et carte « Dernier résultat » avec taille, SSIM, PSNR, MAE, MSE et durée.
 - Raccourcis : `Ctrl+O` fichier, `Ctrl+D` dossier, `Ctrl+L` effacer, `Ctrl+Entrée` compresser.
 
+### Captures d'écran
+
+![Interface — capture 1](screenshots/interface-1.png)
+
+![Interface — capture 2](screenshots/interface-2.png)
+
 ## Utilisation
 
 ```bash
