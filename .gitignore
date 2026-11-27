@@ -1,0 +1,14 @@
+# Environnement virtuel et caches
+media_env/
+__pycache__/
+*.py[cod]
+
+# Fichiers de test lourds et résultats générés
+test/*.jpg
+test/*.jpeg
+test/*.png
+test/*.tif
+test/*.tiff
+test/*.mp4
+test/*.bin
+*.bin
