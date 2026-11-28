@@ -12,8 +12,9 @@ Stratégie (mesurée sur les fichiers de test du dossier) :
              métriques calculées sur une vignette (beaucoup plus rapide).
   * Audio  : Opus > AC-3 > WMA > DTS > AMR, FLAC si la taille le permet.
              Les codecs dont le débit minimal dépasse le budget sont écartés.
-  * Vidéo  : H.265+Opus > VP9+Opus > VP8+Opus.  Un court extrait sert à
-             départager les combinaisons ; un seul encodage complet est fait.
+  * Vidéo  : H.265+Opus en 2 passes. L'audio prend le débit minimal qui garde
+             son PSNR, tout le reste de la taille cible va à l'image. SSIM
+             minimum 0,96, mesuré sur la vidéo entière en pleine résolution.
 
 Mesures sur les fichiers de test (cible 30 %) :
   - mandrill.tif  : AVIF q≈97 -> 23,8 % / SSIM 0,989 / PSNR 41,7 dB
@@ -38,6 +39,7 @@ import lzma
 import math
 import os
 import queue
+import re
 import shutil
 import struct
 import subprocess
@@ -89,7 +91,7 @@ IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp", ".avif",
 
 # nom : (encodeur ffmpeg, extension, kbps min, kbps max, args, préférence qualité)
 AUDIO_CODECS = {
-    "Opus": ("libopus", ".opus", 6, 510, ["-ar", "48000"], 6),
+    "Opus": ("libopus", ".opus", 6, 256, ["-ar", "48000"], 6),
     "AC-3": ("ac3", ".ac3", 32, 640, ["-ar", "48000", "-ac", "2"], 5),
     "WMA": ("wmav2", ".wma", 32, 320, ["-ar", "48000", "-ac", "2"], 4),
     "DTS": ("dca", ".dts", 256, 1509, ["-strict", "-2", "-ar", "48000", "-ac", "2"], 3),
@@ -119,9 +121,15 @@ SPEED = {
                         jxl_effort=7, sample=6, refine=True, passes=3),
 }
 
-def video_args(vcodec, speed=None):
-    """Toujours le réglage le plus efficace en SSIM (H.265 medium + tune ssim)."""
-    return list(VIDEO_CODECS[vcodec]["args"])
+def video_args(vcodec, speed=None, preset=None):
+    """Réglage le plus efficace en SSIM (H.265 + tune ssim), preset ajustable."""
+    a = list(VIDEO_CODECS[vcodec]["args"])
+    if preset and "-preset" in a:
+        a[a.index("-preset") + 1] = preset
+    return a
+
+
+VIDEO_SSIM_MIN = 0.96      # SSIM vidéo minimum exigé (image/audio inchangés)
 
 
 FW, FH = 256, 144          # taille d'analyse vidéo (au lieu de 320x240)
@@ -165,8 +173,8 @@ def basic_stats(a, b, peak):
     return float(np.mean(np.abs(d))), mse, psnr_from_mse(mse, peak)
 
 
-def run(cmd):
-    p = subprocess.run(cmd, capture_output=True)
+def run(cmd, cwd=None):
+    p = subprocess.run(cmd, capture_output=True, cwd=cwd)
     if p.returncode != 0:
         raise RuntimeError(f"{' '.join(str(x) for x in cmd[:4])}...\n"
                            f"{p.stderr.decode('utf-8', 'replace')[-900:]}")
@@ -281,6 +289,28 @@ def video_stats(orig, comp, sample=False):
         ss = mean_ssim(fa[..., None], fb[..., None])
         r.append((mae, mse, min(ps, 100.0), ss))
     return tuple(float(x) for x in np.mean(r, axis=0))
+
+
+def video_full_stats(orig, comp):
+    """SSIM et PSNR sur toutes les images, à la résolution d'origine.
+
+    Plus fiable que l'ancienne mesure (16 images, 256x144, niveaux de gris)
+    qui surestimait le SSIM : un SSIM mesuré ici >= seuil vaut pour la vidéo entière.
+    """
+    g = ("[0:v]setpts=PTS-STARTPTS,split=2[a1][a2];"
+         "[1:v]setpts=PTS-STARTPTS,split=2[b1][b2];"
+         "[a1][b1]ssim;[a2][b2]psnr")
+    p = run(["ffmpeg", "-hide_banner", "-nostats", "-v", "info", "-i", comp, "-i", orig,
+             "-an", "-lavfi", g, "-f", "null", "-"])
+    err = p.stderr.decode("utf-8", "replace")
+    m = re.search(r"SSIM[^\n]*All:([0-9.]+)", err)
+    if not m:
+        raise RuntimeError("Mesure SSIM impossible (tailles ou images différentes ?).")
+    ssim = float(m.group(1))
+    mp = re.search(r"PSNR[^\n]*average:([0-9.]+|inf)", err)
+    psnr = float(mp.group(1)) if mp and mp.group(1) != "inf" else 100.0
+    mse = 255.0 ** 2 / (10 ** (psnr / 10)) if psnr < 100 else 0.0
+    return mse, psnr, ssim
 
 
 def _thumb(path_or_img, maxd=METRIC_MAX):
@@ -495,83 +525,95 @@ def enc_audio(path, codec, ratio, td, speed="Équilibré", dur=None):
                  lossless=(codec == "FLAC"), psnr=ps, mae=mae, mse=mse)
 
 
-def make_sample(path, td, seconds):
-    """Extrait court réencodé : timestamps propres, comparaison de frames fiable."""
-    dur, audio = media_info(path)
-    ss = min(2.0, dur / 4.0)
-    length = min(seconds, max(1.0, dur - ss))
-    out = os.path.join(td, "sample.mkv")
-    cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{ss:.2f}", "-t", f"{length:.2f}",
-           "-i", path, "-map", "0:v:0", "-c:v", "libx264", "-preset", "ultrafast",
-           "-crf", "16", "-pix_fmt", "yuv420p"]
-    if audio:
-        cmd += ["-map", "0:a:0", "-c:a", "libopus", "-b:a", "96k"]
-    cmd += [out]
-    run(cmd)
-    return out, length
+AUDIO_LADDER = [24, 32, 48, 64, 96, 128, 192, 256]   # kbps essayés (libopus plafonne à 256 kbps en stéréo)
 
 
-def enc_video_sample(path, vcodec, acodec, ratio, td, dur, audio, speed, sample, slen, total_bps):
-    s = SPEED[speed]
+def pick_video_audio(path, acodec, td, psnr_min, max_kbps):
+    """Plus petit débit audio qui garde le PSNR audio >= psnr_min (+3 dB de marge).
+
+    Tout ce qui n'est pas nécessaire à l'audio est rendu à la vidéo : c'est ce qui
+    permet d'atteindre le SSIM exigé sans dépasser la taille cible.
+    """
+    enc, _, _, _, extra, _ = AUDIO_CODECS[acodec]
+    rungs = [k for k in AUDIO_LADDER if k <= max_kbps] or [AUDIO_LADDER[0]]
+    cache = {}
+
+    def good(k):
+        if k not in cache:
+            out = os.path.join(td, f"a_try_{k}.opus")
+            run(["ffmpeg", "-y", "-v", "error", "-i", path, "-vn", "-map", "0:a:0",
+                 "-t", str(AUDIO_SAMPLE), "-c:a", enc, "-b:a", f"{clamp_kbps(acodec, k):g}k"]
+                + extra + [out])
+            cache[k] = audio_stats(path, out)[2] >= psnr_min + 3.0
+        return cache[k]
+
+    lo, hi = 0, len(rungs) - 1            # dichotomie sur l'échelle de débits
+    if not good(rungs[hi]):
+        return rungs[hi]
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if good(rungs[mid]):
+            hi = mid
+        else:
+            lo = mid + 1
+    return rungs[lo]
+
+
+def pick_preset(dur):
+    """Plus lent = meilleur SSIM à débit égal ; on ralentit seulement si la durée le permet."""
+    return "slow" if dur <= 600 else "medium"
+
+
+def enc_video(path, vcodec, acodec, ratio, td, dur, audio, psnr_min, ssim_goal, log=None):
+    """H.265 en 2 passes qui utilise tout le budget de taille, puis SSIM mesuré sur la vidéo entière."""
+    path = os.path.abspath(path)
+    size0 = os.path.getsize(path)
+    target = size0 * ratio - 4096                 # marge : en-tête .bin + conteneur
+    total_bps = target * 8 / max(dur, 0.1)
     aargs, abps = [], 0
     if audio:
+        akbps = pick_video_audio(path, acodec, td, psnr_min, total_bps * 0.30 / 1000)
         enc, _, _, _, extra, _ = AUDIO_CODECS[acodec]
-        abps = total_bps * 0.20  # Opus reste transparent à ~64 kbps : plus de bits pour l'image
-        akbps = clamp_kbps(acodec, abps / 1000)
-        aargs = ["-map", "0:a:0", "-c:a", enc, "-b:a", f"{akbps:g}k"] + extra
-    vbps = max(50_000, (total_bps - abps) * 0.92)
-    out = os.path.join(td, f"s_{vcodec.replace('.', '')}_{acodec.replace('-', '')}.mkv")
-    for _ in range(s["passes"]):
-        run(["ffmpeg", "-y", "-v", "error", "-i", sample, "-map", "0:v:0"]
-            + video_args(vcodec, speed) + ["-b:v", str(int(vbps))] + aargs + [out])
+        abps = akbps * 1000
+        aargs = ["-map", "0:a:0", "-c:a", enc, "-b:a", f"{clamp_kbps(acodec, akbps):g}k"] + extra
+        if log:
+            log(f"  audio {acodec} {akbps} kbps (PSNR >= {psnr_min:.0f} dB), le reste va à l'image")
+    vbps = max(50_000.0, (total_bps - abps) * 0.985)
+    preset = pick_preset(dur)
+    va = video_args(vcodec, preset=preset)
+
+    run(["ffmpeg", "-y", "-v", "error", "-i", path, "-map", "0:v:0", "-an"] + va
+        + ["-b:v", str(int(vbps)), "-x265-params", "pass=1:stats=x265_2pass.log",
+           "-f", "null", "-"], cwd=td)
+
+    best, last = None, None
+    for i in range(4):
+        out = os.path.join(td, f"v_{vcodec.replace('.', '')}_{acodec.replace('-', '')}_{i}.mkv")
+        run(["ffmpeg", "-y", "-v", "error", "-i", path, "-map", "0:v:0"] + va
+            + ["-b:v", str(int(vbps)), "-x265-params", "pass=2:stats=x265_2pass.log"]
+            + aargs + [out], cwd=td)
         sz = os.path.getsize(out)
-        sample_target = total_bps * slen / 8  # cible réelle ramenée à l'extrait
-        if sz <= sample_target * 1.05:
+        last = (out, sz, vbps)
+        if sz <= target and (best is None or sz > best[1]):
+            best = last
+        if sz <= target and sz >= 0.975 * target:
             break
-        vbps *= 0.92 * sample_target / max(1.0, sz)
-    mae, mse, ps, ss = video_stats(sample, out, sample=True)
+        # correction additive : le reste (audio, conteneur) est constant
+        vbps = max(50_000.0, vbps + (target * 0.99 - sz) * 8 / max(dur, 0.1))
+    out, sz, vbps = best or last
+
+    mse, ps, ss = video_full_stats(path, out)
     aps = None
     if audio:
-        _, _, aps = audio_stats(sample, out)
-    info = f"V MAE={f(mae)} MSE={f(mse)} PSNR={f(ps, 2)} dB SSIM={f(ss, 4)}"
+        _, _, aps = audio_stats(path, out)
+    info = f"V PSNR={f(ps, 2)} dB SSIM={f(ss, 4)} (vidéo entière) | {int(vbps / 1000)} kbps | preset {preset}"
     if aps is not None:
         info += f" | A PSNR={f(aps, 2)} dB"
     rank = (round(ss, 4), VIDEO_CODECS[vcodec]["pref"], aps or 0.0)
-    return _cand(f"{vcodec}+{acodec}", f"{vcodec}+{acodec}", out, ".mkv", sz,
-                 sz <= sample_target * 1.05, rank, info,
-                 lossless=False, ssim=ss, psnr=ps, mae=mae, mse=mse,
-                 apsnr=aps, video_bps=int(vbps))
-
-
-def enc_video_full(path, vcodec, acodec, ratio, td, dur, audio, speed, sample_cand, total_bps):
-    s = SPEED[speed]
-    aargs, abps = [], 0
-    if audio:
-        enc, _, _, _, extra, _ = AUDIO_CODECS[acodec]
-        abps = total_bps * 0.30
-        akbps = clamp_kbps(acodec, abps / 1000)
-        aargs = ["-map", "0:a:0", "-c:a", enc, "-b:a", f"{akbps:g}k"] + extra
-    # marge de sécurité : l'extrait sous-estime souvent le débit du fichier complet
-    vbps = (sample_cand.get("video_bps") or max(50_000, (total_bps - abps) * 0.92)) * 0.95
-    out = os.path.join(td, f"v_{vcodec.replace('.', '')}_{acodec.replace('-', '')}.mkv")
-    target = os.path.getsize(path) * ratio
-    for _ in range(s["passes"]):
-        run(["ffmpeg", "-y", "-v", "error", "-i", path, "-map", "0:v:0"]
-            + video_args(vcodec, speed) + ["-b:v", str(int(vbps))] + aargs + [out])
-        sz = os.path.getsize(out)
-        if sz <= target:
-            break
-        vbps *= 0.90 * target / max(1.0, sz)
-    info = (f"V PSNR={f(sample_cand['psnr'], 2)} dB SSIM={f(sample_cand['ssim'], 4)} "
-            f"(extrait) | bitrate={int(vbps / 1000)} kbps")
-    if sample_cand.get("apsnr") is not None:
-        info += f" | A PSNR={f(sample_cand['apsnr'], 2)} dB"
     return _cand(f"{vcodec}+{acodec}" + ("" if audio else " (silencieux)"),
-                 f"{vcodec}+{acodec}", out, ".mkv", sz, sz <= target,
-                 sample_cand["rank"], info, lossless=False,
-                 ssim=sample_cand["ssim"], psnr=sample_cand["psnr"],
-                 mae=sample_cand.get("mae"), mse=sample_cand.get("mse"),
-                 apsnr=sample_cand.get("apsnr"), video_bps=int(vbps))
+                 f"{vcodec}+{acodec}", out, ".mkv", sz, sz <= target, rank, info,
+                 lossless=False, ssim=ss, psnr=ps, mae=None, mse=mse,
+                 apsnr=aps, video_bps=int(vbps))
 
 
 # ------------------------------------------------------------------ conteneur
@@ -630,7 +672,8 @@ def _pick(cands, kind, o):
     ok = [c for c in cands if c["ok"]]
     pool = ok or cands
     if kind in ("image", "vidéo"):
-        good = [c for c in pool if c["ssim"] >= o["ssim_min"]]
+        thr = max(o["ssim_min"], VIDEO_SSIM_MIN) if kind == "vidéo" else o["ssim_min"]
+        good = [c for c in pool if c["ssim"] >= thr]
         if good:
             pool = good
     return max(pool, key=lambda c: c["rank"])
@@ -692,18 +735,13 @@ def process_file(path, o, log, out_path=None):
 
         else:  # vidéo
             dur, audio = media_info(path)
-            total_bps = size0 * 8 * ratio / max(dur, 0.1)
-            sample, slen = (make_sample(path, td, s["sample"])
-                            if dur > s["sample"] * 1.6 else (path, dur))
-            # H.265 + Opus est le couple le plus efficace en SSIM : un seul
-            # encodage d'extrait sert à régler le débit, puis un encodage complet.
-            acodec = "Opus"
-            chosen = _try(log, enc_video_sample, path, "H.265", acodec, ratio, td,
-                          dur, audio, speed, sample, slen, total_bps)
+            goal = max(o["ssim_min"], VIDEO_SSIM_MIN)
+            # H.265 + Opus : 2 passes, tout le budget de taille va à l'image.
+            chosen = _try(log, enc_video, path, "H.265", "Opus", ratio, td, dur, audio,
+                          o["psnr_min"], goal, log)
             if not chosen:
                 raise RuntimeError("L'encodage H.265 a échoué.")
-            cands = [enc_video_full(path, "H.265", acodec, ratio, td, dur, audio,
-                                    speed, chosen, total_bps)]
+            cands = [chosen]
 
         if not cands:
             raise RuntimeError("Aucun codec n'a fonctionné (vérifiez ffmpeg et les modules).")
@@ -737,8 +775,9 @@ def process_file(path, o, log, out_path=None):
             f"(référence min {o['psnr_min']:.0f} dB : "
             f"{'OK' if best.get('psnr', 0) >= o['psnr_min'] else 'codec perceptuel'})")
     elif kind == "vidéo":
-        log(f"   SSIM vidéo >= {o['ssim_min']} : "
-            f"{'OK' if best['ssim'] >= o['ssim_min'] else 'NON'} "
+        vgoal = max(o["ssim_min"], VIDEO_SSIM_MIN)
+        log(f"   SSIM vidéo >= {vgoal} : "
+            f"{'OK' if best['ssim'] >= vgoal else 'NON ATTEINT à cette taille cible'} "
             f"| PSNR {f(best['psnr'], 2)} dB")
         if best.get("apsnr") is not None:
             log(f"   PSNR audio {f(best['apsnr'], 2)} dB")
@@ -924,7 +963,7 @@ class App(tk.Tk):
                           "• texte : meilleur lossless\n"
                           "• image : AVIF\n"
                           "• audio : Opus\n"
-                          "• vidéo : H.265 + Opus (tune SSIM)",
+                          "• vidéo : H.265 2 passes, SSIM ≥ 0,96",
                   style="Muted.TLabel", wraplength=290, justify="left").grid(
                       row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
         o.columnconfigure(1, weight=1)

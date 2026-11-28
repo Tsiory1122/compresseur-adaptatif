@@ -14,7 +14,7 @@ Le meilleur codec est appliqué automatiquement selon le type détecté :
 | Texte | meilleur codec sans perte parmi xz, bzip2, Brotli, LZ4, 7-Zip | restauration bit-à-bit identique |
 | Image | **AVIF** | repli JPEG-XL / PNG-8 si l'AVIF échoue ; DjVu si `cjb2`/`ddjvu` sont installés |
 | Audio | **Opus** | comparaison interne avec AC-3, WMA, DTS, AMR, FLAC |
-| Vidéo | **H.265 + Opus** (`-tune ssim`) | pré-réglage du débit sur un extrait, puis un seul encodage complet |
+| Vidéo | **H.265 + Opus** (2 passes, `-tune ssim`) | audio au débit minimal gardant son PSNR, tout le reste du budget va à l'image ; SSIM ≥ 0,96 mesuré sur la vidéo entière |
 
 Pour chaque candidat, le programme calcule **MAE**, **MSE**, **PSNR** et **SSIM**
 (selon le type), vérifie la taille cible et garde le meilleur compromis.
@@ -32,6 +32,8 @@ Pour chaque candidat, le programme calcule **MAE**, **MSE**, **PSNR** et **SSIM*
 ![Interface — capture 1](screenshots/interface-1.png)
 
 ![Interface — capture 2](screenshots/interface-2.png)
+
+![Interface — capture 3](screenshots/interface-3.png)
 
 ## Utilisation
 
